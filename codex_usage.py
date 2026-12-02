@@ -115,3 +115,12 @@ def to_payload(result, now=None):
 
 def get_usage():
     return to_payload(read_limits())
+
+
+def display_payload(payload, remaining=False):
+    """Convert only displayed percentages; preserve reset times and actual severity."""
+    result = dict(payload)
+    if remaining and result.get("ok"):
+        result["s"] = 100 - result["s"]
+        result["w"] = 100 - result["w"]
+    return result
