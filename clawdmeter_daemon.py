@@ -46,11 +46,11 @@ import httpx
 
 # ---- Config ---------------------------------------------------------------
 
-DEFAULT_POLL_INTERVAL = 60     # seconds between Claude API refreshes
+DEFAULT_POLL_INTERVAL = 60     # seconds between Codex API refreshes
 DEFAULT_PUSH_INTERVAL = 20     # seconds between HTTP pushes to the device
 POLL_RETRY_MIN = 5             # first retry delay after a failed poll
 POLL_RETRY_MAX = 60            # ceiling for the failed-poll backoff
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_ACTIVITY_PORT = 8788   # localhost-only listener for the Claude Code hooks
 
@@ -85,7 +85,7 @@ API_HEADERS_TEMPLATE = {
 # A daemon launched windowless (pythonw) or headless has no visible console, so
 # every message also goes to this file — the one place to look when "it didn't
 # start". Kept small by a crude size cap (rotate to .1 past ~1 MB).
-LOG_PATH = Path.home() / ".clawdmeter-daemon.log"
+LOG_PATH = Path.home() / ".codexmeter-daemon.log"
 _LOG_MAX_BYTES = 1_000_000
 _log_lock = threading.Lock()
 
@@ -126,7 +126,7 @@ _last_claude_refresh = 0.0
 # ---- Config persistence ---------------------------------------------------
 # Remembers the transport you pick in the tray, so it survives restarts.
 
-CONFIG_PATH = Path.home() / ".clawdmeter-daemon.json"
+CONFIG_PATH = Path.home() / ".codexmeter-daemon.json"
 
 
 def load_config() -> dict:
@@ -213,7 +213,7 @@ class State:
         """Full detail for the icon's hover tooltip (multi-line). Push targets are
         trimmed to hosts and capped so even many devices stay readable."""
         with self.lock:
-            lines = [f"clawdmeter — {self.status}"]
+            lines = [f"codexmeter — {self.status}"]
             p = self.payload
             if p.get("ok"):
                 lines.append(f"5h {p['s']}%   7d {p['w']}%")
@@ -235,7 +235,7 @@ class State:
         a long push-target list would otherwise stretch the whole popover, so we show
         the first host plus a count and leave the full list to the hover tooltip."""
         with self.lock:
-            parts = [f"clawdmeter — {self.status}"]
+            parts = [f"codexmeter — {self.status}"]
             p = self.payload
             if p.get("ok"):
                 parts.append(f"5h {p['s']}%  7d {p['w']}%")
@@ -511,29 +511,19 @@ def poll_api(token: str) -> tuple[dict | None, bool]:
 
 
 def do_poll() -> bool:
-    """One poll cycle: token -> API -> update shared state. True if fresh data landed."""
-    token = read_token()
-    if not token:
-        state.set_status(_auth_hint or "No token - run 'claude setup-token'")
-        state.set_payload({"ok": False})
+    """Read Codex usage with the local authenticated CLI."""
+    from codex_usage import get_usage
+    try:
+        payload = get_usage()
+    except Exception as exc:
+        state.set_payload({"ok": False}, keep_last_good=False)
+        state.set_status("Codex error - retrying")
+        log(f"Codex usage unavailable: {type(exc).__name__}: {exc}")
         return False
-    payload, auth_failed = poll_api(token)
-    if auth_failed:
-        state.set_status("Refreshing token...")
-        creds = _read_credentials_file()
-        oauth = _get_oauth_block(creds) if creds else None
-        if oauth and creds:
-            new_token = _refresh_token(oauth, creds)
-            if new_token:
-                payload, _ = poll_api(new_token)
-    if payload is not None:
-        state.set_payload(payload)
-        state.set_status("Connected")
-        log(f"5h={payload['s']}% 7d={payload['w']}% st={payload['st']}")
-        return True
-    if "token" not in state.status.lower():
-        state.set_status("API error - retrying")
-    return False
+    state.set_payload(payload)
+    state.set_status("Connected")
+    log(f"5h={payload['s']}% 7d={payload['w']}% st={payload['st']}")
+    return True
 
 
 def poller_loop(interval: float) -> None:
@@ -546,7 +536,7 @@ def poller_loop(interval: float) -> None:
     POLL_RETRY_MAX so a genuinely dead API is not hammered. A token problem needs
     the user, so that one waits out the full interval.
     """
-    log(f"Polling Claude every {interval:.0f}s")
+    log(f"Polling Codex every {interval:.0f}s")
     retry = POLL_RETRY_MIN
     while not state.stop_event.is_set():
         if do_poll() or "token" in state.status.lower():
@@ -807,7 +797,7 @@ def push_loop(stop: threading.Event, targets_fn, interval: float) -> None:
         if payload.get("ok") and urls:
             for url in urls:
                 try:
-                    r = httpx.post(url, json=payload, timeout=10.0)
+                    r = httpx.post(url, json=payload, timeout=10.0, trust_env=False)
                     if r.status_code >= 400:
                         log(f"Push {url} HTTP {r.status_code}")
                         ok_urls.discard(url)
@@ -1270,8 +1260,8 @@ def run_with_tray(transports: "Transports") -> None:
         pystray.MenuItem("Refresh now", on_refresh),
         pystray.MenuItem("Quit", on_quit),
     )
-    icon = pystray.Icon("clawdmeter", icon=icons["searching"],
-                        title="clawdmeter - starting...", menu=menu)
+    icon = pystray.Icon("codexmeter", icon=icons["searching"],
+                        title="codexmeter - starting...", menu=menu)
 
     def updater():
         last = None
@@ -1321,8 +1311,8 @@ def run_console() -> None:
 # The command always uses the *current* interpreter (windowless on Windows), so
 # there is never a hardcoded Python path to go stale.
 
-AUTOSTART_NAME = "clawdmeter"               # Windows Run value / Task Manager label
-LAUNCHD_LABEL = "com.giovi321.clawdmeter"   # macOS LaunchAgent Label
+AUTOSTART_NAME = "codexmeter"               # Windows Run value / Task Manager label
+LAUNCHD_LABEL = "com.aleq.codexmeter"   # macOS LaunchAgent Label
 _WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -1608,7 +1598,7 @@ def hooks_uninstall() -> str:
 # ---- Entry point ----------------------------------------------------------
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Deliver Claude usage to a desk device (serial / push / serve).")
+    ap = argparse.ArgumentParser(description="Deliver Codex usage to a desk device (serial / push / serve).")
     # Transports (any combination; defaults to --serve if none chosen).
     ap.add_argument("--serial", nargs="?", const="auto", default=None,
                     metavar="PORT", help="use USB serial; optional COM port (else auto-detect)")
@@ -1644,15 +1634,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.install_hooks or args.uninstall_hooks:
-        if args.uninstall_hooks:
-            print(hooks_uninstall())
-            return
-        cfg = load_config()
-        if args.activity_port is not None:
-            cfg["activity_port"] = args.activity_port
-            save_config(cfg)
-        print(hooks_install(int(cfg.get("activity_port", DEFAULT_ACTIVITY_PORT))))
-        return
+        ap.error("Claude hooks are not supported by CodexMeter")
 
     # Autostart management runs and exits; it never starts the daemon.
     if args.install:
@@ -1699,7 +1681,7 @@ def main() -> None:
     # default — push if a target is configured (env/config), otherwise serve.
     initial = chosen or cfg.get("transport")
     if not initial:
-        initial = "push" if cfg.get("push_url") else "serve"
+        initial = "push"
     save_config(cfg)
 
     threading.Thread(target=poller_loop, args=(args.interval,), daemon=True).start()
@@ -1707,7 +1689,7 @@ def main() -> None:
     transports.select(initial)
     log(f"clawdmeter-daemon: transport = {initial}  (switch from the tray menu)")
     relay = ActivityRelay(transports, int(cfg.get("activity_port", DEFAULT_ACTIVITY_PORT)))
-    relay.start()
+    # Claude-specific activity hooks disabled in Codex MVP.
 
     use_tray = not args.no_tray
     if use_tray and not tray_backend_available():
@@ -1730,7 +1712,7 @@ def main() -> None:
             run_console()
     else:
         run_console()
-    relay.stop()
+    # No activity relay started.
     transports.shutdown()
     log("Stopped")
 
