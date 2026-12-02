@@ -131,6 +131,7 @@ CONFIG_PATH = Path.home() / ".codexmeter-daemon.json"
 
 def load_config() -> dict:
     cfg = {
+        "remaining": False,       # display quota left instead of used
         "transport": None,        # "serial" | "push" | "serve"
         "push_url": "",
         "serve_host": DEFAULT_HOST,
@@ -184,6 +185,7 @@ class State:
         self.push_target = ""      # device URL, if push transport active
         self.endpoint = ""         # serve URL, if serve transport active
         self.hid_enabled = True
+        self.remaining = False
         self.stop_event = threading.Event()
         self.refresh_event = threading.Event()
 
@@ -216,7 +218,7 @@ class State:
             lines = [f"codexmeter — {self.status}"]
             p = self.payload
             if p.get("ok"):
-                lines.append(f"5h {p['s']}%   7d {p['w']}%")
+                lines.append(f"5h {p['s']}%   7d {p['w']}% ({'remaining' if self.remaining else 'used'})")
             if self.port:
                 lines.append("serial " + self.port)
             if self.push_target:
@@ -238,7 +240,7 @@ class State:
             parts = [f"codexmeter — {self.status}"]
             p = self.payload
             if p.get("ok"):
-                parts.append(f"5h {p['s']}%  7d {p['w']}%")
+                parts.append(f"5h {p['s']}%  7d {p['w']}% ({'remaining' if self.remaining else 'used'})")
             if self.port:
                 parts.append("serial " + self.port)
             if self.push_target:
@@ -512,9 +514,9 @@ def poll_api(token: str) -> tuple[dict | None, bool]:
 
 def do_poll() -> bool:
     """Read Codex usage with the local authenticated CLI."""
-    from codex_usage import get_usage
+    from codex_usage import get_usage, display_payload
     try:
-        payload = get_usage()
+        payload = display_payload(get_usage(), remaining=state.remaining)
     except Exception as exc:
         state.set_payload({"ok": False}, keep_last_good=False)
         state.set_status("Codex error - retrying")
@@ -522,7 +524,7 @@ def do_poll() -> bool:
         return False
     state.set_payload(payload)
     state.set_status("Connected")
-    log(f"5h={payload['s']}% 7d={payload['w']}% st={payload['st']}")
+    log(f"5h={payload['s']}% 7d={payload['w']}% ({'remaining' if state.remaining else 'used'}) st={payload['st']}")
     return True
 
 
@@ -1615,6 +1617,12 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL,
                     help="seconds between Claude API refreshes (default 60)")
+    display_group = ap.add_mutually_exclusive_group()
+    display_group.add_argument("--remaining", dest="remaining", action="store_true",
+                               help="display remaining quota (saved for next launch)")
+    display_group.add_argument("--used", dest="remaining", action="store_false",
+                               help="display consumed quota (saved for next launch)")
+    ap.set_defaults(remaining=None)
     ap.add_argument("--tray", action="store_true", help="show the tray icon (default)")
     ap.add_argument("--no-tray", action="store_true", help="run headless in the console")
     # Autostart at login (per-user, no admin). Cross-platform.
@@ -1652,6 +1660,9 @@ def main() -> None:
 
     # Remembered config; a transport flag (or the tray menu) overrides it.
     cfg = load_config()
+    if args.remaining is not None:
+        cfg["remaining"] = args.remaining
+    state.remaining = bool(cfg.get("remaining", False))
     if not cfg.get("push_url"):
         cfg["push_url"] = (os.environ.get("CLAWDMETER_PUSH_URL")
                            or os.environ.get("SMALLTV_PUSH_URL") or "")
@@ -1683,6 +1694,8 @@ def main() -> None:
     if not initial:
         initial = "push"
     save_config(cfg)
+    if state.remaining:
+        log("Remaining mode: stock firmware colors and mascot still interpret percentages as used")
 
     threading.Thread(target=poller_loop, args=(args.interval,), daemon=True).start()
     transports = Transports(cfg)
